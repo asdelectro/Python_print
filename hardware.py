@@ -4,6 +4,8 @@ import ctypes
 import sys
 import os
 import platform
+
+from station import DeviceSnapshot
 from ctypes import c_uint32, c_uint64, c_uint8, c_char_p, POINTER, byref, create_string_buffer
 
 # Global variables for DLL and functions
@@ -23,6 +25,8 @@ def init_dll():
     # Find DLL
     exe_dir = os.path.dirname(os.path.abspath(sys.executable if getattr(sys, 'frozen', False) else __file__))
     dll_path = os.path.join(exe_dir, "RCDevices.dll")
+    if getattr(sys, 'frozen', False) and not os.path.isfile(dll_path):
+        dll_path = os.path.join(os.path.dirname(__file__), "RCDevices.dll")
     
     if not os.path.exists(dll_path):
         raise FileNotFoundError(f"DLL not found: {dll_path}")
@@ -132,35 +136,41 @@ class RCDevicesClient:
         """Get device database information"""
         return get_device_database_info(handle)
     
+    def read_snapshot(self, checks_enabled):
+        handles = self.get_device_list()
+        if len(handles) != 1:
+            return DeviceSnapshot(len(handles))
+        handle = handles[0]
+        serial = self.get_device_serial(handle)
+        if not checks_enabled:
+            return DeviceSnapshot(1, serial)
+        info = self.get_device_database_info(handle)
+        if info["result"] != ERR_DB_OK:
+            raise OSError(f"GetDeviceDatabaseInfo: {info['result']}")
+        return DeviceSnapshot(
+            1, serial, info["tests_ok"], info["calibration_ok"],
+            info["prog_time"], info["calib_time"],
+        )
+
+    def get_device_info(self, handle):
+        return {
+            "handle": handle,
+            "mcu_id": self.get_device_mcu_id(handle),
+            "serial": self.get_device_serial(handle),
+            "db_info": self.get_device_database_info(handle),
+        }
+
     def get_all_devices_info(self):
-        """Get all information for all devices"""
-        devices = get_device_list()
-        result = []
-        
-        for handle in devices:
-            device_info = {
-                "handle": handle,
-                "mcu_id": get_device_mcu_id(handle),
-                "serial": get_device_serial(handle),
-                "db_info": get_device_database_info(handle)
-            }
-            result.append(device_info)
-        
-        return result
-    
+        return [self.get_device_info(handle) for handle in self.get_device_list()]
+
     def get_single_device(self):
-        """Get single device info. Raises exception if 0 or more than 1 device found"""
-        device_count = self.get_device_count()
-        
-        if device_count == 0:
+        handles = self.get_device_list()
+        if not handles:
             raise Exception("No devices found. Check connection and drivers.")
-        elif device_count > 1:
-            raise Exception(f"Multiple devices found ({device_count}). Only single device mode supported.")
-        
-        # Get info for the single device
-        all_devices = self.get_all_devices_info()
-        return all_devices[0]
-    
+        if len(handles) != 1:
+            raise Exception(f"Multiple devices found ({len(handles)}). Only single device mode supported.")
+        return self.get_device_info(handles[0])
+
     def get_version(self):
         """Get version info"""
         return {

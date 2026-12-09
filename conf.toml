@@ -59,11 +59,12 @@ dm_size_mm = 5
 dm_pixels = 300
 
 [printing]
+print_method = "gdi"
 print_scale = 0.5
-printer_name = "TSC TE300 #2"
+printer_name = "TSC TX610"
 print_dpi = 600
-print_offset_x = 1
-print_offset_y = 5
+print_offset_x = 0
+print_offset_y = 0
 print_width = 0
 print_height = 0
 

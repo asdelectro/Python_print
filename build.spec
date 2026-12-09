@@ -1,54 +1,41 @@
-# -*- mode: python ; coding: utf-8 -*-
-# Updated Spec file for Data Matrix label printer
-# pyinstaller build.spec  
+﻿# -*- mode: python ; coding: utf-8 -*-
+# Сборка: pyinstaller build.spec --noconfirm  ->  dist\LabelPrinter.exe
+# Окно открывается без консоли. Версия — VERSION в version.py, время сборки пишется ниже.
 
 import os
-from PyInstaller.utils.hooks import collect_submodules, collect_data_files
+from datetime import datetime
+
+from PyInstaller.utils.hooks import collect_submodules, collect_data_files, collect_dynamic_libs
+
+os.makedirs('build', exist_ok=True)
+build_info = os.path.join('build', 'build_info.txt')
+with open(build_info, 'w', encoding='utf-8') as stamp:
+    stamp.write(datetime.now().strftime('%d.%m.%Y %H:%M'))
+
 reportlab_hiddenimports = collect_submodules('reportlab')
-
-critical_reportlab_modules = [
-    'reportlab.pdfgen.canvas',
-    'reportlab.lib.units',
-    'reportlab.graphics.renderPDF',
-    'reportlab.graphics.shapes',
-    'reportlab.graphics.barcode.common',
-    'reportlab.graphics.barcode',
-    'reportlab.graphics',
-]
-
-datamatrix_modules = [
-    'pylibdmtx.pylibdmtx',
-    'pylibdmtx',
-]
 
 a = Analysis(
     ['main.py'],
     pathex=[],
     binaries=[
-        ('RCDevices.dll', '.'),  
-    ],
+        ('RCDevices.dll', '.'),
+        # Зависимость RCDevices.dll (база тестов и калибровки). Без неё DLL прибора не загрузится.
+        ('libmysql64.dll', '.'),
+    ] + collect_dynamic_libs('pylibdmtx'),
     datas=[
-        ('templates', 'templates'), 
-        ('static', 'static'),      
-        ('print_labels.py', '.'),  
-        ('hardware.py', '.'),       
-        ('conf.toml', '.'),         
-        ('template51x25.pdf', '.'), 
-    ] + collect_data_files('reportlab'), 
+        ('conf.toml', '.'),
+        ('template51x25.pdf', '.'),
+        (build_info, '.'),
+    ] + collect_data_files('reportlab'),
     hiddenimports=[
-        'flask',
-        'flask.templating',
-        'jinja2',
-        'werkzeug',
-        'requests',     
+        'PySide6.QtWidgets', 'PySide6.QtGui', 'PySide6.QtCore', 'PySide6.QtSvg',
+        'requests',
         'hardware',
         'print_labels',
+        'version',
         'PyPDF2',
         'PIL.Image',
-        'PIL.ImageWin',  
-        'psycopg2',
-        'psycopg2._psycopg',
-        'psycopg2.extensions',
+        'PIL.ImageWin',
         'win32print',
         'win32ui',
         'pythoncom',
@@ -56,25 +43,13 @@ a = Analysis(
         'toml',
         'pylibdmtx',
         'pylibdmtx.pylibdmtx',
-        'socket',
-        'datetime',
-        'logging',
-        'subprocess',
-        'ctypes',
-        'platform',
-        
-    ] + reportlab_hiddenimports + critical_reportlab_modules,
-    hookspath=['.'],
+    ] + reportlab_hiddenimports,
+    hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
     excludes=[],
     noarchive=False,
 )
-
-reportlab_found = any('reportlab' in str(imp) for imp in a.pure)
-flask_found = any('flask' in str(imp) for imp in a.pure)
-print(f"ReportLab moduke found: {reportlab_found}")
-print(f"Flask Module found: {flask_found}")
 
 pyz = PYZ(a.pure)
 
@@ -91,7 +66,7 @@ exe = EXE(
     upx=True,
     upx_exclude=[],
     runtime_tmpdir=None,
-    console=True, 
+    console=False,
     disable_windowed_traceback=False,
     argv_emulation=False,
     target_arch=None,

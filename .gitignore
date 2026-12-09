@@ -1,42 +1,35 @@
-dd# Python
+# Python
 __pycache__/
 *.py[cod]
-*$py.class
-*.so
-.Python
-env/
 .venv/
 venv/
-ENV/
-env.bak/
-venv.bak/ ''
+.pytest_cache/
+.ruff_cache/
 
 # PyInstaller
 build/
 dist/
+*.exe
 *.manifest
-*.msi
 
-# IDE и редакторы
+# IDE
 .vscode/
 .idea/
-*.swp
-*.swo
-*~
 
-# Логи
+# Логи и временные файлы
 *.log
-logs/
-
-# Временные файлы
 *.tmp
-*.temp
-temp_*.pdf
+temp_*
 web_label.pdf
 
-# Базы данных и конфиги
+# Журнал печати и локальные базы
 *.db
 *.sqlite
 *.sqlite3
-config.ini
 .env
+
+# Рабочие файлы агента
+.agent-docs/
+
+# Остаток TortoiseHg
+.hg/

@@ -1,16 +1,17 @@
 from reportlab.pdfgen import canvas
 from reportlab.lib.units import mm
+from reportlab.lib.utils import ImageReader
 from PyPDF2 import PdfReader, PdfWriter
 import io
-import win32print
+import win32con
 import win32ui
-from PIL import Image, ImageWin
+from PIL import Image, ImageOps, ImageWin
+from time import perf_counter
 import fitz
 import logging
 import os
-import psycopg2
 import socket
-import re
+from device_serial import serial_model
 import subprocess
 import toml
 
@@ -80,6 +81,9 @@ class LabelPrinter:
 
         # Print settings
         printing = config["printing"]
+        self.print_method = printing.get("print_method", "acrobat")
+        if self.print_method not in ("acrobat", "gdi"):
+            raise ValueError("[printing].print_method: допустимы acrobat и gdi")
         self.print_scale = printing["print_scale"]
         self.printer_name = printing["printer_name"]
         self.print_dpi = printing["print_dpi"]
@@ -165,25 +169,10 @@ class LabelPrinter:
             if dm_img is None:
                 return False
 
-            # Save temporary image
-            temp_dm_path = "temp_datamatrix.png"
-            dm_img.save(temp_dm_path)
-
-            # Add to canvas
             canvas_obj.drawImage(
-                temp_dm_path,
-                x_mm * mm,
-                y_mm * mm,
-                width=size_mm * mm,
-                height=size_mm * mm,
-                preserveAspectRatio=True,
+                ImageReader(dm_img), x_mm * mm, y_mm * mm,
+                width=size_mm * mm, height=size_mm * mm, preserveAspectRatio=True,
             )
-
-            # Remove temporary file
-            try:
-                os.remove(temp_dm_path)
-            except:
-                pass
 
             self.logger.info(f"Data Matrix added at position ({x_mm}, {y_mm})")
             return True
@@ -403,22 +392,7 @@ class LabelPrinter:
         )
 
     def _validate_serial_number(self, serial_number: str) -> str:
-        patterns = {
-            "RC-102": r"^RC-102-\d{6}$",
-            "RC-103": r"^RC-103-\d{6}$",
-            "RC-103G": r"^RC-103G-\d{6}$",
-            "RC-110": r"^RC-110-\d{6}$",
-            "RC-410": r"^RC-410-\d{6}$",
-        }
-
-        for device_type, pattern in patterns.items():
-            if re.match(pattern, serial_number):
-                return device_type
-
-        raise ValueError(
-            f"Неверный формат серийного номера: {serial_number}. "
-            f"Ожидается формат: RC-XXX-XXXXXX или RC-XXXG-XXXXXX"
-        )
+        return serial_model(serial_number)
 
     def create_label(
         self,
@@ -501,43 +475,82 @@ class LabelPrinter:
             self.logger.error(f"Label creation error: {e}")
             return False
 
-    def pdf_to_image(self, pdf_path: str):
-        """Convert PDF to image"""
+    def pdf_to_image(self, pdf_path: str, dpi_x=None, dpi_y=None):
+        """Растрировать первую страницу в физической сетке принтера."""
+        dpi_x = self.print_dpi if dpi_x is None else dpi_x
+        dpi_y = dpi_x if dpi_y is None else dpi_y
+        if dpi_x <= 0 or dpi_y <= 0:
+            raise ValueError("Драйвер вернул недопустимое разрешение")
+        with fitz.open(pdf_path) as document:
+            pixmap = document[0].get_pixmap(
+                matrix=fitz.Matrix(dpi_x / 72, dpi_y / 72),
+                colorspace=fitz.csGRAY, alpha=False,
+            )
+            image = Image.frombytes("L", (pixmap.width, pixmap.height), pixmap.samples)
+        return image.convert("1", dither=Image.Dither.NONE)
+
+    def _print_gdi(self, pdf_path, printer_name):
+        started = perf_counter()
+        dc = win32ui.CreateDC()
+        dc.CreatePrinterDC(printer_name)
         try:
-            pdf_document = fitz.open(pdf_path)
-            page = pdf_document[0]
-            mat = fitz.Matrix(self.print_dpi / 72, self.print_dpi / 72)
-            pix = page.get_pixmap(matrix=mat, alpha=False)
-            img_data = pix.tobytes("png")
-            image = Image.open(io.BytesIO(img_data))
+            dpi_x = dc.GetDeviceCaps(win32con.LOGPIXELSX)
+            dpi_y = dc.GetDeviceCaps(win32con.LOGPIXELSY)
+            image = self.pdf_to_image(pdf_path, dpi_x, dpi_y)
+            ink = ImageOps.invert(image.convert("L")).getbbox()
+            if ink is None:
+                raise ValueError("На этикетке нет печатаемого изображения")
 
-            # Сохраняем в BMP (без сжатия)
-            temp_bmp = "temp_uncompressed.bmp"
-            image.save(temp_bmp, "BMP")
-            image = Image.open(temp_bmp)
+            # PDF begins at the sheet corner, the DC at the printable corner.
+            x = dc.GetDeviceCaps(win32con.PHYSICALOFFSETX)
+            y = dc.GetDeviceCaps(win32con.PHYSICALOFFSETY)
+            width = dc.GetDeviceCaps(win32con.HORZRES)
+            height = dc.GetDeviceCaps(win32con.VERTRES)
+            left, top, right, bottom = ink
+            if left - x < 0 or top - y < 0 or right - x > width or bottom - y > height:
+                raise ValueError("Макет выходит за печатную область драйвера")
 
-            # Удаляем временный файл
+            # Сдвиг всего изображения, мм: компенсирует смещение стикера в ленте.
+            # Ушедшая за край часть обрезается, печать не отменяется.
+            piece = image.crop(ink)
+            shift_x = left - x + round(self.print_offset_x * dpi_x / 25.4)
+            shift_y = top - y + round(self.print_offset_y * dpi_y / 25.4)
+            cut_left, cut_top = max(0, -shift_x), max(0, -shift_y)
+            cut_right = min(piece.width, width - shift_x)
+            cut_bottom = min(piece.height, height - shift_y)
+            if cut_left >= cut_right or cut_top >= cut_bottom:
+                raise ValueError("Сдвиг выводит изображение за печатную область")
+            piece = piece.crop((cut_left, cut_top, cut_right, cut_bottom))
+            target = (shift_x + cut_left, shift_y + cut_top, shift_x + cut_right, shift_y + cut_bottom)
+
+            dib = ImageWin.Dib(piece)
+            dc.StartDoc(os.path.basename(pdf_path))
             try:
-                os.remove(temp_bmp)
-            except:
-                pass
-
-            pdf_document.close()
-            return image
-        except Exception as e:
-            self.logger.error(f"PDF conversion error: {e}")
-            return None
+                dc.StartPage()
+                dib.draw(ImageWin.HDC(dc.GetSafeHdc()), target)
+                dc.EndPage()
+                dc.EndDoc()
+            except Exception:
+                dc.AbortDoc()
+                raise
+            self.logger.info(f"GDI: задание передано в {printer_name} за {perf_counter() - started:.3f} с")
+            return True
+        finally:
+            dc.DeleteDC()
 
     def print_label(
         self, pdf_path: str = None, printer_name: str = None, scale: float = None
     ):
-        """Print PDF using direct subprocess call with process termination"""
+        """Отправить PDF выбранным в конфигурации способом."""
         if pdf_path is None:
             pdf_path = self.temp_filename
         if printer_name is None:
             printer_name = self.printer_name
 
         try:
+            if self.print_method == "gdi":
+                return self._print_gdi(pdf_path, printer_name)
+
             full_pdf_path = os.path.abspath(pdf_path)
             acrobat_path = self.acrobat_path
 
