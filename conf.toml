@@ -58,7 +58,15 @@ dm_y_mm = 4.1
 dm_size_mm = 5
 dm_pixels = 300
 
+[error_label]
+center_x_mm = 25.5
+title_y_mm = 6
+serial_y_mm = 12
+reason_y_mm = 17
+line_spacing_mm = 4
+
 [printing]
+print_errors = false
 print_method = "gdi"
 print_scale = 0.5
 printer_name = "TSC TX610"

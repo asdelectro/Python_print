@@ -1,7 +1,7 @@
 """Версия программы. Меняй VERSION перед сборкой, время сборки build.spec пишет сам."""
 from pathlib import Path
 
-VERSION = "2.0.0"
+VERSION = "2.1.0"
 BUILD_INFO = "build_info.txt"
 
 

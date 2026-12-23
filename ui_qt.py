@@ -10,7 +10,7 @@ from PySide6.QtCore import (
 )
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
-    QApplication, QComboBox, QDialog, QDoubleSpinBox,
+    QApplication, QCheckBox, QComboBox, QDialog, QDoubleSpinBox,
     QFileDialog, QFormLayout, QHBoxLayout,
     QLabel, QLineEdit, QMessageBox, QPushButton,
 )
@@ -42,6 +42,8 @@ def write_toml_keys(path, updates: dict):
         text, count = pattern.subn(
             lambda m, value=value: f"{m.group('indent')}{key}{m.group('sep')}{value}", text, count=1
         )
+        if not count and key == "print_errors":
+            text, count = re.subn(r"(?m)^\[printing\].*$", lambda m: f"{m[0]}\n{key} = {value}", text, count=1)
         if not count:
             raise KeyError(key)
     Path(path).write_text(text, encoding="utf-8")
@@ -79,10 +81,15 @@ class DeviceWorker(QObject):
                 if not self.printer.create_label(serial, str(self.template), pdf):
                     raise ValueError("проверьте шаблон и настройки")
 
+            def prepare_error(serial, reason):
+                self.printer.create_error_label(serial, reason, pdf)
+
             def send(serial, physical):
                 if not physical:
                     return True
                 operation = "Перепечатка" if self.repeat_serial == serial else "Печать"
+                if self.station.notice_reason:
+                    operation = "Ошибка"
                 self.repeat_serial = None
                 printer = self.printer
 
@@ -112,6 +119,8 @@ class DeviceWorker(QObject):
 
             self.station = Station(hardware.read_snapshot, send)
             self.station.prepare = prepare
+            self.station.prepare_error = prepare_error
+            self.station.print_errors = getattr(self.printer, "print_errors", False) is True
             self.station.on_progress = self.publish
             self.station.last_printed = last_printed
             self.timer = QTimer(self)
@@ -133,7 +142,7 @@ class DeviceWorker(QObject):
     def publish(self):
         s = self.station
         view = (s.state, s.model, s.current, s.printed_serial, s.detail,
-                s.checks_enabled, s.physical_print)
+                s.checks_enabled, s.physical_print, s.held_serial, s.notice_duplicate)
         if self.last_view != view:
             self.changed.emit(view)
             self.last_view = view
@@ -150,6 +159,8 @@ class DeviceWorker(QObject):
         """Перечитать conf.toml: сдвиг, принтер и способ печати действуют со следующей этикетки."""
         try:
             self.printer = self.printer_factory()
+            if self.station:
+                self.station.print_errors = self.printer.print_errors
         except Exception as exc:
             self.warned.emit(f"Настройки не применены, печать идёт по старым: {exc}")
 
@@ -159,14 +170,20 @@ class DeviceWorker(QObject):
             self.station.select_model(name)
             self.poll()
 
-    @Slot()
-    def reprint(self):
-        if self.station:
+    @Slot(str)
+    def reprint(self, serial):
+        if self.station and serial == self.station.printed_serial:
             self.repeat_serial = self.station.printed_serial
             self.station.reprint()
             # Если перепечатка отклонена до отправки, следующая печать не должна стать «Перепечаткой».
             self.repeat_serial = None
             self.publish()
+
+    @Slot(str)
+    def resume(self, serial):
+        if self.station and serial == self.station.held_serial:
+            self.station.resume()
+            self.poll()
 
     @Slot()
     def reset_model(self):
@@ -242,6 +259,14 @@ class Window(Panel):
         dialog.setMinimumWidth(420)
         form = QFormLayout(dialog)
 
+        errors = QCheckBox("Печатать этикетку с ошибкой вместо блокировки")
+        errors.setChecked(config.get("printing", {}).get("print_errors", False) is True)
+        form.addRow(errors)
+        hint = QLabel("При отказе или повторном номере станция выдаст служебную этикетку. "
+                      "Если флажок снят, станция ждёт решения оператора.")
+        hint.setWordWrap(True)
+        form.addRow(hint)
+
         method = QComboBox()
         method.addItems(["gdi", "acrobat"])
         method.setCurrentText(config.get("printing", {}).get("print_method", "gdi"))
@@ -311,10 +336,11 @@ class Window(Panel):
         def save_config():
             if QMessageBox.question(
                 dialog, "Настройки принтера",
-                "Записать способ печати, принтер, путь к Acrobat и сдвиг изображения в conf.toml?",
+                "Сохранить настройки печати и режим обработки ошибок в conf.toml?",
             ) != QMessageBox.StandardButton.Yes:
                 return
             updates = {
+                "print_errors": str(errors.isChecked()).lower(),
                 "printer_name": _toml_literal(printer_name.text()),
                 "print_method": _toml_literal(method.currentText()),
                 "path": _toml_literal(acrobat_path.text()),
@@ -372,6 +398,7 @@ def run_window(printer_factory, template, device_factory=RCDevicesClient, conf_p
     worker.warned.connect(window.warn)
     window.selectModel.connect(worker.model)
     window.reprint.connect(worker.reprint)
+    window.resumeRequested.connect(worker.resume)
     window.resetModel.connect(worker.reset_model)
     window.checksChanged.connect(worker.checks)
     window.physicalChanged.connect(worker.physical)

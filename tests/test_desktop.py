@@ -140,6 +140,74 @@ class WindowRenderTests(unittest.TestCase):
         self.addCleanup(self.app.processEvents)
         self.addCleanup(self.window.close)
 
+    def test_worker_records_notice_then_manual_reprint_only_for_same_serial(self):
+        from station import DeviceSnapshot, State
+        from ui_qt import DeviceWorker
+        device = Mock()
+        serial = "RC-103-111111"
+        device.read_snapshot.return_value = DeviceSnapshot(1, serial, 1, 1, 1, 1)
+        printer = Mock(print_errors=True)
+        worker = DeviceWorker(lambda: printer, "unused", lambda: device)
+        worker.journal = self.window.journal
+        worker.journal.add(serial, "Печать")
+        worker.start()
+        self.addCleanup(worker.stop)
+        worker.model("RC-103")
+        worker.pool.submit(lambda: None).result(timeout=3)
+        worker.poll()
+        self.assertEqual(worker.station.state, State.NOTICE)
+        self.assertEqual(worker.journal.today()[0][2], "Ошибка")
+        printer.create_label.assert_not_called()
+        worker.reprint("RC-103-222222")
+        printer.create_label.assert_not_called()
+        worker.reprint(serial)
+        worker.pool.submit(lambda: None).result(timeout=3)
+        worker.poll()
+        self.assertEqual(worker.station.state, State.DONE)
+        self.assertEqual(worker.journal.today()[0][2], "Перепечатка")
+
+    def test_notice_pdf_and_history(self):
+        import fitz
+        from print_labels import LabelPrinter
+        serial = "RC-103-123456"
+        journal = self.window.journal
+        journal.add(serial, "Ошибка")
+        self.assertIsNone(journal.last(serial))
+        pdf = journal.path.with_suffix(".pdf")
+        printer = LabelPrinter()
+        printer.create_error_label(serial, "тесты, калибровка, время программирования, время калибровки", str(pdf))
+        with fitz.open(pdf) as doc:
+            text = doc[0].get_text()
+            self.assertIn(serial, text)
+            self.assertIn("CHECK FAILED", text)
+            self.assertIn("Tests, calibration, programming time, calibration time", " ".join(text.split()))
+            self.assertTrue(text.isascii())
+        printer.create_error_label(serial, "Этикетка уже печаталась: 23.12.2026 14:32", str(pdf))
+        with fitz.open(pdf) as doc:
+            text = doc[0].get_text()
+            self.assertIn("LABEL ALREADY PRINTED", text)
+            self.assertIn(serial, text)
+            self.assertIn("23.12.2026 14:32", text)
+            self.assertTrue(text.isascii())
+
+    def test_existing_settings_accept_error_mode(self):
+        import toml
+        from ui_qt import write_toml_keys
+        path = self.window.journal.path.with_suffix(".toml")
+        path.write_text("[printing]\nprint_method = 'gdi'\n[acrobat]\n", encoding="utf-8")
+        write_toml_keys(path, {"print_errors": "true"})
+        self.assertIs(toml.load(str(path))["printing"]["print_errors"], True)
+
+    def test_hold_shows_original_serial_and_disables_repeat_after_swap(self):
+        from station import DeviceSnapshot, State
+        w = self.window
+        w.render((State.ALREADY_PRINTED, "RC-103", DeviceSnapshot(1, "RC-103-654321"),
+                  "RC-103-123456", "вчера", True, True, "RC-103-123456"))
+        self.assertIn("RC-103-123456", w.feedback.text())
+        self.assertFalse(w.again.isEnabled())
+        self.assertFalse(w.resume.isHidden())
+        self.assertTrue(w.reset.isHidden())
+
     def test_done_is_green_and_reprint_needs_same_device(self):
         from station import DeviceSnapshot, State
 

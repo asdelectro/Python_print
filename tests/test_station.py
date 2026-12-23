@@ -23,6 +23,74 @@ class StationTests(unittest.TestCase):
         self.assertEqual(self.s.state, State.SELECT_MODEL)
         self.s.select_model("RC-103")
 
+    def test_hold_survives_disconnect_and_swap_until_acknowledged(self):
+        for duplicate in (False, True):
+            self.setUp()
+            self.current = device(tests_ok=int(duplicate))
+            self.s.last_printed = lambda serial: "вчера" if serial == A else None
+            self.s.poll()
+            reason = self.s.detail
+            self.assertFalse(self.s.reset_model())
+            for self.current in (DeviceSnapshot(0), device(B)):
+                self.s.poll()
+                self.assertEqual(self.s.held_serial, A)
+                self.assertEqual(self.s.detail, reason)
+                self.s.reprint()
+                self.send.assert_not_called()
+            self.s.resume()
+            self.s.poll()
+            self.send.assert_called_once_with(B, True)
+
+    def test_skip_does_not_prompt_again_until_device_changes(self):
+        self.s.last_printed = lambda serial: "вчера" if serial == A else None
+        self.s.poll()
+        self.s.resume()
+        self.s.poll()
+        self.assertEqual(self.s.state, State.SKIPPED)
+        self.current = device(B)
+        self.s.poll()
+        self.send.assert_called_once_with(B, True)
+
+    def test_notice_once_then_next_device_without_pause(self):
+        for duplicate in (False, True):
+            self.setUp()
+            self.s.print_errors = True
+            self.s.prepare_error = Mock()
+            self.s.prepare = Mock()
+            self.current = device(tests_ok=int(duplicate))
+            self.s.last_printed = lambda serial: "вчера" if serial == A else None
+            self.s.poll()
+            self.s.poll()
+            self.send.assert_called_once_with(A, True)
+            self.s.prepare.assert_not_called()
+            self.s.prepare_error.assert_called_once_with(A, self.s.detail)
+            self.assertIn("вчера" if duplicate else "тесты", self.s.detail)
+            self.assertEqual(self.s.state, State.NOTICE)
+            self.current = device(B)
+            self.s.poll()
+            self.s.prepare.assert_called_once_with(B)
+            self.assertEqual(self.s.state, State.DONE)
+
+    def test_notice_send_failure_requires_acknowledgement(self):
+        self.s.print_errors = True
+        self.s.prepare_error = Mock()
+        self.current = device(tests_ok=0)
+        self.send.return_value = False
+        self.s.poll()
+        self.current = device(B)
+        self.s.poll()
+        self.assertEqual(self.s.held_serial, A)
+        self.assertEqual(self.s.detail, "Ошибка печати")
+        self.send.assert_called_once_with(A, True)
+
+    def test_notice_requires_same_device_and_reason(self):
+        self.s.print_errors = True
+        self.s.prepare_error = Mock()
+        self.read.side_effect = [device(tests_ok=0), device(B, tests_ok=0)]
+        self.s.poll()
+        self.s.prepare_error.assert_called_once()
+        self.send.assert_not_called()
+
     def test_swap_before_print_blocks_send(self):
         self.read.side_effect = [device(), device(B)]
         self.s.poll()

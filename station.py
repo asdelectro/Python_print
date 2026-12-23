@@ -19,6 +19,8 @@ class State(Enum):
     WRONG_MODEL = auto()
     MULTIPLE = auto()
     SWAPPED = auto()
+    NOTICE = auto()
+    SKIPPED = auto()
 
 
 @dataclass(frozen=True)
@@ -40,6 +42,12 @@ class Station:
         self._read = read_device
         self._send = send_label
         self.prepare = None
+        self.prepare_error = None
+        self.print_errors = False
+        self.held_serial = None
+        self.notice_reason = None
+        self.notice_duplicate = False
+        self._skipped_serial = None
         self.on_progress = None
         # serial -> когда этикетка уже печаталась (строка) или None. Задаёт окно из журнала.
         self.last_printed: Callable[[str], str | None] | None = None
@@ -65,7 +73,7 @@ class Station:
     def reset_model(self) -> bool:
         """Сбросить выбор модели. Во время проверки, печати и после подмены нельзя."""
         with self._lock:
-            if self.state in (State.SELECT_MODEL, State.CHECKING, State.PRINTING, State.SWAPPED):
+            if self.state not in (State.CONNECT, State.DONE, State.NOTICE, State.SKIPPED, State.MULTIPLE):
                 return False
             self.model = None
             self.printed_serial = None
@@ -82,7 +90,7 @@ class Station:
             return False
         return True
 
-    def _admission(self) -> tuple[State, str] | None:
+    def _identity_error(self) -> tuple[State, str] | None:
         device = self.current
         if device.count == 0:
             return State.CONNECT, "Прибор отключён"
@@ -94,6 +102,10 @@ class Station:
             return State.REJECTED, "Неверный серийный номер"
         if model != self.model:
             return State.WRONG_MODEL, f"Подключён {model}, выбран {self.model}"
+        return None
+
+    def _check_failure(self) -> tuple[State, str] | None:
+        device = self.current
         if self.checks_enabled:
             failures = [
                 reason for passed, reason in (
@@ -107,12 +119,30 @@ class Station:
                 return State.REJECTED, ", ".join(failures)
         return None
 
+    def _hold(self, serial):
+        self.held_serial = serial or "Номер неизвестен"
+
+    def resume(self):
+        with self._lock:
+            if not self.held_serial:
+                return
+            self._skipped_serial = self.held_serial
+            self.held_serial = None
+            self.printed_serial = None
+            self.detail = ""
+            self.state = State.SKIPPED
+
     def poll(self):
         with self._lock:
             if self.state == State.PRINTING and self._pending is not None:
                 self._poll_job()
                 return
             if self.state in (State.CHECKING, State.PRINTING, State.SWAPPED):
+                return
+            if self.held_serial:
+                reason = self.detail
+                self._read_current()
+                self.detail = reason
                 return
             if not self._read_current():
                 return
@@ -124,23 +154,36 @@ class Station:
                 self._ready_for_device()
                 return
             # Тот же прибор после печати не печатается повторно; другой номер — новый прибор.
-            if self.state in (State.DONE, State.ALREADY_PRINTED) and \
-                    self.current.serial == self.printed_serial:
+            if self.state == State.SKIPPED and self.current.serial == self._skipped_serial:
                 return
-            if self.state in (State.REJECTED, State.WRONG_MODEL):
+            if self.state in (State.DONE, State.NOTICE) and self.current.serial == self.printed_serial:
                 return
             self.printed_serial = None
+            self.detail = ""
+            self.notice_reason = None
+            self.notice_duplicate = False
             self.state = State.CHECKING
-            refusal = self._admission()
+            identity_error = self._identity_error()
+            refusal = identity_error or self._check_failure()
             if refusal:
                 self.state, self.detail = refusal
+                if self.state == State.MULTIPLE:
+                    return
+                if self.print_errors and not identity_error:
+                    self._send_checked(self.current.serial, refusal)
+                else:
+                    self._hold(self.current.serial)
                 return
             earlier = self._earlier_print(self.current.serial)
             if earlier:
                 # Уже печатался: только ручное подтверждение через reprint().
-                self.printed_serial = self.current.serial
                 self.detail = f"Этикетка уже печаталась: {earlier}"
-                self.state = State.ALREADY_PRINTED
+                if self.print_errors:
+                    self._send_checked(self.current.serial, (State.ALREADY_PRINTED, self.detail))
+                else:
+                    self.printed_serial = self.current.serial
+                    self.state = State.ALREADY_PRINTED
+                    self._hold(self.current.serial)
                 return
             self._send_checked(self.current.serial)
 
@@ -152,13 +195,24 @@ class Station:
         except Exception:
             return None
 
-    def _send_checked(self, serial: str):
+    def _send_checked(self, serial: str, notice=None):
+        self.notice_reason = notice[1] if notice else None
+        self.notice_duplicate = bool(notice and notice[0] == State.ALREADY_PRINTED)
+        self.detail = self.notice_reason or ""
+        self._submit(serial, None if self.notice_duplicate else notice)
+        if self.state in (State.REJECTED, State.WRONG_MODEL):
+            self._hold(serial)
+
+    def _submit(self, serial, expected_refusal):
         self.state = State.CHECKING
         if self.on_progress:
             self.on_progress()
-        if self.prepare:
+        if self.notice_reason or self.prepare:
             try:
-                self.prepare(serial)
+                if self.notice_reason:
+                    self.prepare_error(serial, self.notice_reason)
+                else:
+                    self.prepare(serial)
             except Exception as exc:
                 self.current = None
                 self.detail = f"Ошибка создания этикетки: {exc}"
@@ -167,9 +221,9 @@ class Station:
         if not self._read_current():
             self.state = State.REJECTED
             return
-        refusal = self._admission()
-        if refusal or self.current.serial != serial:
-            self.state, self.detail = refusal or (State.REJECTED, "Серийный номер изменился")
+        refusal = self._identity_error() or self._check_failure()
+        if self.current.serial != serial or refusal != expected_refusal:
+            self.state, self.detail = refusal or (State.REJECTED, "Серийный номер или результат проверки изменился")
             return
 
         self.state = State.PRINTING
@@ -205,6 +259,7 @@ class Station:
 
     def _finish_job(self, sent, serial):
         if not sent:
+            self._hold(serial)
             if not self.detail:
                 self.detail = "Ошибка печати"
             self.state = State.REJECTED
@@ -219,13 +274,20 @@ class Station:
         if not read_ok or self.current.count != 1 or self.current.serial != serial:
             self.state = State.SWAPPED
             return
-        self.state = State.DONE
+        self.state = State.NOTICE if self.notice_reason else State.DONE
+        self.detail = self.notice_reason or ""
 
     def reprint(self):
         with self._lock:
-            if self.state in (State.DONE, State.ALREADY_PRINTED) and self.printed_serial:
-                self._send_checked(self.printed_serial)
+            if self.state == State.ALREADY_PRINTED or (self.state == State.NOTICE and self.notice_duplicate):
+                if not self.current or self.current.count != 1 or self.current.serial != self.printed_serial:
+                    return
+            elif self.state != State.DONE:
+                return
+            self.held_serial = None
+            self._send_checked(self.printed_serial)
 
     def _ready_for_device(self):
         self.state = State.CONNECT
+        self.printed_serial = None
         self.detail = ""

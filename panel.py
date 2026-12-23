@@ -23,6 +23,8 @@ QTableWidget {background:white;border:0;gridline-color:#e4e6e3;}
 QHeaderView::section {background:#eeefeb;border:0;padding:5px;font-weight:bold;}
 """
 COMMAND = {
+    "NOTICE":"Служебная этикетка. Отключите прибор",
+    "SKIPPED":"Прибор пропущен. Отключите прибор",
     "CHECKING":"Проверка… Оставьте прибор подключённым",
     "PRINTING":"Печать… Оставьте прибор подключённым",
     "DONE":"Отключите прибор", "SWAPPED":"Этикетка не для этого прибора. Не клеить",
@@ -31,10 +33,10 @@ COMMAND = {
     "WRONG_MODEL":"Другая модель. Отключите прибор",
     "MULTIPLE":"Подключено несколько приборов. Оставьте один",
 }
-FAULTS = ("REJECTED", "WRONG_MODEL", "MULTIPLE", "SWAPPED")
+FAULTS = ("NOTICE", "REJECTED", "WRONG_MODEL", "MULTIPLE", "SWAPPED")
 RED_CARD = "QFrame#card {background:#fbeceb;border-color:#d27a82;}"
 # Строки «Печати за сегодня»: первая печать зелёная, перепечатка жёлтая.
-ROW_COLORS = {"Печать":"#e3f4e6", "Перепечатка":"#fdf0c8"}
+ROW_COLORS = {"Ошибка":"#fbeceb", "Печать":"#e3f4e6", "Перепечатка":"#fdf0c8"}
 CENTER = Qt.AlignmentFlag.AlignCenter
 
 class Journal:
@@ -52,7 +54,7 @@ class Journal:
     def last(self, serial):
         """Когда этикетка этого прибора печаталась последний раз, или None."""
         with sqlite3.connect(self.path) as db:
-            row = db.execute("SELECT max(stamp) FROM prints WHERE serial=?", (serial,)).fetchone()
+            row = db.execute("SELECT max(stamp) FROM prints WHERE serial=? AND operation != 'Ошибка'", (serial,)).fetchone()
         if not row or not row[0]:
             return None
         return datetime.fromisoformat(row[0]).strftime("%d.%m.%Y %H:%M")
@@ -66,7 +68,8 @@ class Journal:
 class Panel(QWidget):
     selectModel = Signal(str)
     resetModel = Signal()
-    reprint = Signal()
+    reprint = Signal(str)
+    resumeRequested = Signal(str)
     checksChanged = Signal(bool)
     physicalChanged = Signal(bool)
     diagnosis = Signal()
@@ -104,6 +107,7 @@ class Panel(QWidget):
         self.warning.setStyleSheet("background:#a62b38;color:white;padding:6px;")
         self.root.addWidget(self.warning)
         self.banner = QLabel(alignment=CENTER)
+        self.banner.setTextFormat(Qt.TextFormat.PlainText)
         self.banner.setWordWrap(True)
         self.root.addWidget(self.banner)
         self.pages = QStackedWidget()
@@ -157,6 +161,9 @@ class Panel(QWidget):
         self.diag = QPushButton("Диагностика")
         foot.addWidget(self.reset)
         foot.addWidget(self.diag)
+        self.resume = QPushButton()
+        self.resume.clicked.connect(lambda: self.resumeRequested.emit(self.held_serial))
+        foot.addWidget(self.resume)
         foot.addWidget(self.again)
         self.root.addLayout(foot)
         self.table = QTableWidget(0,3)
@@ -169,7 +176,7 @@ class Panel(QWidget):
         self.root.addWidget(self.table)
         self.history.toggled.connect(self.toggle_history)
         self.reset.clicked.connect(self.resetModel)
-        self.again.clicked.connect(self.reprint)
+        self.again.clicked.connect(lambda: self.reprint.emit(self.serial))
         self.diag.clicked.connect(self.diagnosis)
         self.dialog = QDialog(self)
         self.dialog.setWindowTitle("Служебное окно")
@@ -210,13 +217,17 @@ class Panel(QWidget):
                     self.table.setItem(i,j,item)
 
     def render(self, view):
-        state, model, current, printed, detail, checks, physical = view
+        state, model, current, printed, detail, checks, physical, *extra = view
+        held = extra[0] if extra else None
+        self.held_serial = held
+        duplicate = len(extra) > 1 and extra[1]
         state = getattr(state,"name",state)
         count = current.count if current is not None else None
         self.serial = current.serial if current is not None else None
         idle = state in ("SELECT_MODEL","CONNECT")
         done = state == "DONE"
         repeat = state == "ALREADY_PRINTED"
+        notice = state == "NOTICE"
         # Прибор подключён, а модель не выбрана: не молчим, просим выбрать.
         unselected = state == "SELECT_MODEL" and bool(count)
         match = bool(printed and count == 1 and self.serial == printed)
@@ -240,6 +251,16 @@ class Panel(QWidget):
         command = COMMAND.get(state,"Требуется проверка станции")
         if station_fault:
             command = "Этикетка не напечатана. Отключите прибор и подключите снова"
+        if held:
+            detail = f"{held} · {detail}"
+            command = "Печать заблокирована. Подтвердите отказ"
+            if repeat:
+                command = "Этот прибор уже печатался. Повторите печать или пропустите"
+            elif station_fault:
+                command = "Ошибка станции. Проверьте очередь печати и подтвердите"
+            command = f"{held} · {command}"
+        if notice and not physical:
+            command = "Служебная этикетка сохранена в PDF. Отключите прибор"
         if unselected:
             command = "Выберите модель прибора — без неё печать не начнётся"
         color = {"DONE":"#168345","CHECKING":"#f2c34c","PRINTING":"#f2c34c"}.get(state,"#a5303d")
@@ -256,7 +277,9 @@ class Panel(QWidget):
         self.last.setText(printed or self.serial or "")
         self.last.setVisible(done)
         self.completedDevice.setVisible(done)
-        self.reset.setVisible(bool(model) and state not in ("CHECKING","PRINTING","SWAPPED"))
+        self.resume.setVisible(bool(held))
+        self.resume.setText("Пропустить и продолжить" if repeat else "Подтвердить и продолжить")
+        self.reset.setVisible(bool(model) and not held and state not in ("CHECKING","PRINTING","SWAPPED"))
         self.cards[0].setStyleSheet(RED_CARD if state in FAULTS else "")
         self.cards[1].setStyleSheet(RED_CARD if state == "SWAPPED" else "")
         self.numbers[0].setText(self.serial or "—")
@@ -268,7 +291,9 @@ class Panel(QWidget):
         self.pictures[1].animate(state == "PRINTING" and physical)
         self.feedback.setText(detail)
         self.feedback.setVisible(bool(detail))
+        repeat = repeat or (notice and duplicate)
         self.again.setText("Напечатать ещё раз" if repeat else "Перепечатать")
         self.again.setVisible(done or repeat)
         self.again.setEnabled(match)
-        self.diag.setVisible(state == "REJECTED" and not station_fault and bool(self.serial))
+        rejected = state == "REJECTED" or (notice and not duplicate)
+        self.diag.setVisible(rejected and not station_fault and bool(self.serial) and (not held or self.serial == held))

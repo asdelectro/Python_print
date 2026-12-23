@@ -1,3 +1,4 @@
+from reportlab.pdfbase import pdfmetrics
 from reportlab.pdfgen import canvas
 from reportlab.lib.units import mm
 from reportlab.lib.utils import ImageReader
@@ -81,6 +82,8 @@ class LabelPrinter:
 
         # Print settings
         printing = config["printing"]
+        self.print_errors = printing.get("print_errors", False) is True
+        self.error_layout = config.get("error_label", {})
         self.print_method = printing.get("print_method", "acrobat")
         if self.print_method not in ("acrobat", "gdi"):
             raise ValueError("[printing].print_method: допустимы acrobat и gdi")
@@ -393,6 +396,44 @@ class LabelPrinter:
 
     def _validate_serial_number(self, serial_number: str) -> str:
         return serial_model(serial_number)
+
+    def create_error_label(self, serial, reason, output_pdf):
+        """Отдельная служебная этикетка без фона изделия и DataMatrix."""
+        layout = self.error_layout
+        center = layout.get("center_x_mm", 25.5) * mm
+        font = "Helvetica-Bold"
+        page = canvas.Canvas(output_pdf, pagesize=(51 * mm, 25 * mm))
+
+        def line(text, y, size):
+            page.setFont(font, size)
+            page.drawCentredString(center, (25 - y) * mm, text)
+
+        prefix = "Этикетка уже печаталась: "
+        if reason.startswith(prefix):
+            title = "LABEL ALREADY PRINTED"
+            message = reason.removeprefix(prefix)
+        else:
+            title = "CHECK FAILED"
+            fields = {
+                "тесты": "tests",
+                "калибровка": "calibration",
+                "время программирования": "programming time",
+                "время калибровки": "calibration time",
+            }
+            message = ", ".join(fields[item] for item in reason.split(", ")).capitalize()
+        line(title, layout.get("title_y_mm", 6), 8)
+        line(serial, layout.get("serial_y_mm", 12), 12)
+        y = layout.get("reason_y_mm", 17)
+        lines = [""]
+        for word in message.split():
+            candidate = (lines[-1] + " " + word).strip()
+            if pdfmetrics.stringWidth(candidate, font, 6) > 47 * mm:
+                lines.append(word)
+            else:
+                lines[-1] = candidate
+        for index, text in enumerate(lines):
+            line(text, y + index * layout.get("line_spacing_mm", 4), 6)
+        page.save()
 
     def create_label(
         self,
